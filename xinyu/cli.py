@@ -1,4 +1,4 @@
-"""Xinyu CLI: Discord export, contexts, preparation, and guild listing."""
+"""Xinyu CLI: Discord import/export, contexts, preparation, and guild listing."""
 
 import argparse
 import json
@@ -10,6 +10,7 @@ from .contexts import build_contexts
 from .dataset import format_stats, format_validation, stats_path, validate_path
 from .env import load_dotenv, token_from_env
 from .export import run_export
+from .import_package import run_import
 from .prepare import prepare
 
 
@@ -38,13 +39,19 @@ def _validate(args):
 
 
 def main(argv=None):
-    load_dotenv()
     parser = argparse.ArgumentParser(
         prog="xinyu",
         description="Xinyu — export messages from a Discord account and build datasets.",
     )
     parser.add_argument("--version", action="version", version=f"Xinyu {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    importer = sub.add_parser("import", help="Importer un package de données Discord hors ligne")
+    importer.add_argument("--input", required=True, help="Archive ZIP Discord ou dossier extrait")
+    importer.add_argument("--output", default="data/messages.jsonl", help="Fichier JSONL de sortie")
+    importer.add_argument("--author-id", help="ID du compte si account/user.json ne le fournit pas")
+    importer.add_argument("--resume", action="store_true", help="Ajouter les nouveaux messages sans doublons")
+    importer.set_defaults(action=run_import)
 
     exporter = sub.add_parser("export", help="Export messages from an account")
     exporter.add_argument("--guild-id", required=True)
@@ -132,6 +139,8 @@ def main(argv=None):
     ):
         parser.error("Paramètres de contextes invalides")
     try:
+        if args.command != "import":
+            load_dotenv()
         result = args.action(args)
         if result is False:
             sys.exit(1)
