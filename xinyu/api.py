@@ -1,6 +1,7 @@
 """Minimal Discord HTTP client for message export."""
 
 import json
+import math
 import sys
 import time
 from urllib.error import HTTPError, URLError
@@ -31,11 +32,27 @@ def _error_payload(error):
 class DiscordAPI:
     def __init__(self, token):
         self.token = token
+        self._reset_at: dict[str, float] = {}
+
+    def _observe_rate_limit(self, path, headers):
+        try:
+            remaining = int(headers.get("X-RateLimit-Remaining", ""))
+            delay = float(headers.get("X-RateLimit-Reset-After", ""))
+        except (TypeError, ValueError):
+            return
+        if remaining == 0 and math.isfinite(delay) and delay > 0:
+            self._reset_at[path] = time.monotonic() + delay
 
     def get(self, path, params=None, forbidden_ok=False):
         url = API_ROOT + path + ("?" + urlencode(params) if params else "")
         transient_retries = 0
         while True:
+            # Keep the major route ID, but not pagination query parameters.
+            deadline = self._reset_at.pop(path, None)
+            if deadline is not None:
+                delay = deadline - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
             request = Request(
                 url,
                 headers={
@@ -46,6 +63,7 @@ class DiscordAPI:
             )
             try:
                 with urlopen(request, timeout=30) as response:
+                    self._observe_rate_limit(path, response.headers)
                     try:
                         return json.load(response)
                     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -59,6 +77,8 @@ class DiscordAPI:
                     try:
                         delay = float(retry_after)
                     except (TypeError, ValueError):
+                        delay = 1.0
+                    if not math.isfinite(delay):
                         delay = 1.0
                     scope = " (limite globale)" if error.headers.get("X-RateLimit-Global") == "true" else ""
                     print(

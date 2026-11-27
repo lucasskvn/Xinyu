@@ -8,7 +8,7 @@ import time
 
 from .api import DiscordAPI, accessible_channels, iter_guilds
 from .env import load_dotenv
-from .jsonl import load_jsonl
+from .jsonl import load_jsonl, write_json
 
 
 def _load_resume_records(path, full_history=False):
@@ -75,6 +75,26 @@ def _history_channels(args, api):
             yield guild_id, str(channel_id)
 
 
+def _history_state(output, guild_id, identity, resume, author):
+    if guild_id != "dm" and not (guild_id.isascii() and guild_id.isdigit()):
+        raise ValueError("Identifiant de serveur Discord invalide")
+    path = output.with_name(f"{output.name}.history-{guild_id}.json")
+    state = {"output": identity, "authors": {}}
+    if resume:
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass  # A missing or damaged cache must not limit the scan.
+        else:
+            if (isinstance(saved, dict) and saved.get("output") == identity
+                    and isinstance(saved.get("authors"), dict)):
+                state = saved
+    floors = state["authors"].get(author)
+    if not isinstance(floors, dict):
+        floors = state["authors"][author] = {}
+    return path, state, floors
+
+
 def export_messages(args, api=None):
     api, output = _export_target(args, api)
     resume = getattr(args, "resume", False)
@@ -112,20 +132,47 @@ def export_messages(args, api=None):
     file = output.open("a" if resume else "x", encoding="utf-8")
     try:
         with file:
+            stat = os.fstat(file.fileno())
+            identity = [stat.st_dev, stat.st_ino]
+            states = {}
             for guild_id, channel_id in _history_channels(args, api):
                 channels += 1
                 print(f"Salon/fil {channels} ({channel_id}) : lecture de l'historique...", file=sys.stderr, flush=True)
                 before = cursors.get((guild_id, channel_id))
+                oldest = before
+                floor = None
+                if not full_history:
+                    if guild_id not in states:
+                        states[guild_id] = _history_state(output, guild_id, identity, resume, str(args.user_id))
+                    _, _, floors = states[guild_id]
+                    bound = floors.get(channel_id)
+                    if before is not None and isinstance(bound, str) and bound.isascii() and bound.isdigit():
+                        floor = int(bound)
+                complete = False
+                read_page = False
                 while True:
-                    params = {"limit": 100}
+                    # 'before' is exclusive: reaching the verified floor is enough.
+                    if floor is not None and before is not None and int(before) <= floor:
+                        break
+                    params: dict[str, int | str] = {"limit": 100}
                     if before:
                         params["before"] = before
                     page = api.get(f"/channels/{channel_id}/messages", params, forbidden_ok=True)
-                    if page is None or not page:
+                    if page is None:
                         break
+                    if not isinstance(page, list):
+                        raise RuntimeError(f"Historique Discord illisible dans le salon {channel_id}")
+                    if not page:
+                        complete = True
+                        break
+                    read_page = True
+                    page = sorted(page, key=lambda message: int(message["id"]), reverse=True)
+                    if before is not None and int(page[0]["id"]) >= int(before):
+                        raise RuntimeError(f"Pagination de l'historique bloquée dans le salon {channel_id}")
                     for message in page:
                         if not full_history and str(message["author"]["id"]) != str(args.user_id):
                             continue
+                        oldest = str(message["id"])
                         if str(message["id"]) in seen:
                             continue
                         seen.add(str(message["id"]))
@@ -146,8 +193,14 @@ def export_messages(args, api=None):
                             f"Progression : examinés={scanned}, conservés={count}, salons/fils={channels}.",
                             file=sys.stderr, flush=True,
                         )
-                    before = page[-1]["id"]
+                    before = str(page[-1]["id"])
                 file.flush()
+                if guild_id in states and complete and read_page and oldest is not None:
+                    # A denial/crash is not EOF, and a lone empty page can mean no history access.
+                    state_path, state, floors = states[guild_id]
+                    if floors.get(channel_id) != oldest:
+                        floors[channel_id] = oldest
+                        write_json(state_path, state)
                 print(
                     f"Salon/fil {channels} terminé : {scanned} messages examinés, {count} conservés, "
                     f"{empty_text} sans texte ignorés {authors} (dont {attachment_only} avec pièce jointe) au total.",
@@ -190,8 +243,11 @@ def _flatten_results(groups):
             yield group
 
 
-def _oldest_guild_message(api, guild_id, records):
-    """Oldest exported message for the guild, including threads when metadata exists."""
+def _oldest_guild_message(api, guild_id, records, user_id):
+    """Oldest exported message for the same guild and author, including threads."""
+    records = [row for row in records if str(row.get("author_id", user_id)) == str(user_id)]
+    if not records:
+        return None
     tagged = [record for record in records if "guild_id" in record]
     if tagged:
         message_ids = [
@@ -223,7 +279,7 @@ def export_search(args, api=None):
     from_oldest = resume and getattr(args, "from_oldest", False)
     if resume:
         if from_oldest and seen:
-            before = _oldest_guild_message(api, args.guild_id, records)
+            before = _oldest_guild_message(api, args.guild_id, records, args.user_id)
             if before:
                 print(
                     f"Reprise : {count} messages déjà exportés ; recherche avant {before} "
