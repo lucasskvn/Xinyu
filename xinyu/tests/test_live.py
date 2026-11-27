@@ -54,10 +54,11 @@ class HistoryAPI:
 
 class LiveExportTest(unittest.TestCase):
     def setUp(self):
-        folder = self.enterContext(TemporaryDirectory())
-        self.output = Path(folder) / "messages.jsonl"
-        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
-        self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+        resources = contextlib.ExitStack()
+        self.addCleanup(resources.close)
+        self.output = Path(resources.enter_context(TemporaryDirectory())) / "messages.jsonl"
+        resources.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        resources.enter_context(contextlib.redirect_stderr(io.StringIO()))
 
     def export(self, api, *flags):
         with mock.patch("xinyu.export.load_dotenv"), mock.patch("xinyu.cli.load_dotenv"), \
@@ -116,6 +117,19 @@ class LiveExportTest(unittest.TestCase):
         self.assertIn(("/channels/10/messages", {"limit": 100, "before": "99"}), api.calls)
         self.assertFalse(validate_path(self.output, "messages", True)["failed"])
         self.assertEqual(stats_path(self.output)["kind"], "messages")
+
+    def test_full_history_to_offline_pairs(self):
+        api = HistoryAPI({"10": [message("99"), message("98", "8", "Une question ?")],
+                          "20": [message("97"), message("96", "8", "Une autre question ?")]})
+        self.export(api, "--all-guilds", "--full-history")
+        dest = self.output.with_name("replies")
+        calls = api.calls.copy()
+        with mock.patch("xinyu.api.urlopen", side_effect=AssertionError("Appel réseau interdit")), \
+             mock.patch("xinyu.cli.load_dotenv", side_effect=AssertionError("Pas de jeton")):
+            main(["pairs", "--messages", str(self.output), "--author-id", "7", "--output", str(dest)])
+        self.assertEqual(api.calls, calls)
+        self.assertEqual(len(load_jsonl(dest / "pairs.jsonl")), 2)
+        self.assertFalse(validate_path(dest, "pairs", True)["failed"])
 
     def test_full_history_rejects_mixed_resume_and_search(self):
         for first, second in (((), ("--full-history",)), (("--full-history",), ())):
