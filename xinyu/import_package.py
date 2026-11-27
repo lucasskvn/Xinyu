@@ -135,6 +135,7 @@ def _record(row, guild_id, channel_id, author_id):
     content = fields.get("contents", fields.get("content"))
     if not message_id or not isinstance(timestamp, str) or not isinstance(content, str):
         raise ValueError("Message sans ID, Timestamp ou Contents valide.")
+    content = content.replace("\r\n", "\n").replace("\r", "\n")
     try:
         stamp = datetime.fromisoformat(timestamp.strip().replace("Z", "+00:00"))
         if stamp.tzinfo is None:

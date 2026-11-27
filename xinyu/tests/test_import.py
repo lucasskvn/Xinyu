@@ -70,6 +70,31 @@ class ImportTests(unittest.TestCase):
         self.cli("prepare", "--input", self.output, "--output", dataset)
         self.cli("validate", "--input", dataset, "--kind", "style", "--strict")
 
+    def test_import_normalizes_mixed_newlines_in_message_content(self):
+        csv_payload = b'ID,Timestamp,Contents\r\n100,2024-01-01 11:00:00,"a\r\nb\rc\nd"\r\n'
+        json_payload = json.dumps([
+            {"ID": "100", "Timestamp": "2024-01-01 11:00:00", "Contents": "a\r\nb\rc\nd"},
+        ]).encode("utf-8")
+        for layout, extension, payload in (
+            ("directory", "csv", csv_payload),
+            ("zip", "csv", csv_payload),
+            ("zip", "json", json_payload),
+        ):
+            with self.subTest(layout=layout, extension=extension):
+                self.output = self.root / f"{layout}-{extension}.jsonl"
+                member = f"messages/c42/messages.{extension}"
+                if layout == "directory":
+                    source = self.package
+                    path = source / member
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(payload)
+                else:
+                    source = self.root / f"{extension}.zip"
+                    with ZipFile(source, "w") as archive:
+                        archive.writestr(member, payload)
+                self.run_import("--author-id", "99", source=source)
+                self.assertEqual([r["content"] for r in load_jsonl(self.output, repair=False)], ["a\nb\nc\nd"])
+
     def test_json_zip_wrapped_package_and_metadata_fallbacks(self):
         archive = self.root / "package.zip"
         with ZipFile(archive, "w") as z:
