@@ -11,6 +11,7 @@ from .dataset import format_stats, format_validation, stats_path, validate_path
 from .env import load_dotenv, token_from_env
 from .export import run_export
 from .import_package import run_import
+from .pairs import build_offline_pairs
 from .prepare import prepare
 
 
@@ -66,6 +67,10 @@ def main(argv=None):
     )
     exporter.add_argument("--resume", action="store_true", help="extend an existing export")
     exporter.add_argument(
+        "--full-history", action="store_true",
+        help="conserver le texte de tous les auteurs et les références de messages (mode history)",
+    )
+    exporter.add_argument(
         "--from-oldest", action="store_true",
         help="with --resume in search mode: complete history older than the oldest known message in this guild",
     )
@@ -104,6 +109,21 @@ def main(argv=None):
     contexts.add_argument("--resume", action="store_true")
     contexts.set_defaults(action=build_contexts)
 
+    pairs = sub.add_parser("pairs", help="Construire des paires contexte → réponse sans réseau")
+    pairs.add_argument("--messages", default="data/messages.jsonl", help="Historique JSONL multi-auteur")
+    pairs.add_argument("--output", default="data/replies", help="Dossier des paires et des splits")
+    pairs.add_argument("--author-id", "--user-id", required=True, help="Identifiant de l'auteur cible")
+    pairs.add_argument("--window-minutes", type=int, default=10, help="Fenêtre de contexte avant la réponse")
+    pairs.add_argument("--max-context", type=int, default=4, help="Nombre maximum de messages avant groupement")
+    pairs.add_argument("--seed", type=int, default=42)
+    pairs.add_argument("--dedupe", choices=("exact", "none"), default="exact")
+    pairs.add_argument(
+        "--split-by", choices=("conversation", "channel", "time", "hash"), default="conversation",
+        help="Unité de séparation (par défaut, conversation : nouvelle après une pause hors fenêtre)",
+    )
+    pairs.add_argument("--validation-fraction", type=float, default=0.1)
+    pairs.set_defaults(action=build_offline_pairs)
+
     stats = sub.add_parser("stats", help="Show statistics for an export or dataset")
     stats.add_argument("--input", default="data/messages.jsonl")
     stats.add_argument("--json", action="store_true", dest="as_json")
@@ -124,7 +144,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "export":
         history_only = args.dm or args.all_guilds
-        args.method = args.method or ("history" if history_only else "search")
+        args.method = args.method or ("history" if history_only or args.full_history else "search")
+        if args.full_history and args.method != "history":
+            parser.error("--full-history nécessite --method history")
         if history_only and args.method != "history":
             parser.error("--dm et --all-guilds nécessitent --method history")
         if args.from_oldest and (not args.resume or args.method != "search"):
@@ -133,7 +155,12 @@ def main(argv=None):
             parser.error("--guild-id et --user-id doivent être des identifiants numériques Discord")
     if args.command == "contexts" and not args.user_id.isdigit():
         parser.error("--user-id doit être un identifiant numérique Discord")
-    if args.command in ("prepare", "contexts") and not 0 < args.validation_fraction < 1:
+    if args.command == "pairs":
+        if not (args.author_id.isascii() and args.author_id.isdecimal()):
+            parser.error("--author-id doit être un identifiant numérique Discord")
+        if args.window_minutes < 0 or args.max_context < 1:
+            parser.error("--window-minutes doit être positif ou nul et --max-context doit être supérieur à zéro")
+    if args.command in ("prepare", "contexts", "pairs") and not 0 < args.validation_fraction < 1:
         parser.error("--validation-fraction doit être compris entre 0 et 1")
     if args.command == "contexts" and (
         args.limit < 1
@@ -147,7 +174,7 @@ def main(argv=None):
     ):
         parser.error("Paramètres de contextes invalides")
     try:
-        if args.command != "import":
+        if args.command not in ("import", "pairs"):
             load_dotenv()
         result = args.action(args)
         if result is False:

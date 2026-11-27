@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from xinyu.cli import main
+from xinyu.dataset import stats_path, validate_path
 from xinyu.jsonl import load_jsonl
 
 
@@ -90,3 +91,35 @@ class LiveExportTest(unittest.TestCase):
             self.assertEqual(error.exception.code, 2)
         self.assertEqual(api.calls, [])
         self.assertFalse(self.output.exists())
+
+    def test_full_history_preserves_all_text_authors_and_reference_across_resume(self):
+        reference = {"message_id": "96", "channel_id": "10", "guild_id": "1", "type": 0}
+        reply = message("99", "8", message_reference=reference)
+        self.export(HistoryAPI({"10": [reply, message("98", content=" ")]}),
+                    "--guild-id", "1", "--full-history")
+        api = HistoryAPI({"10": [reply, message("98", content=" "), message("96")]})
+        self.export(api, "--guild-id", "1", "--full-history", "--resume")
+        rows = self.rows()
+        self.assertEqual([(r["id"], r["author_id"]) for r in rows], [("99", "8"), ("96", "7")])
+        self.assertEqual(rows[0]["message_reference"], reference)
+        self.assertNotIn("message_reference", rows[1])
+        self.assertIn(("/channels/10/messages", {"limit": 100, "before": "99"}), api.calls)
+        self.assertFalse(validate_path(self.output, "messages", True)["failed"])
+        self.assertEqual(stats_path(self.output)["kind"], "messages")
+
+    def test_full_history_rejects_mixed_resume_and_search(self):
+        for first, second in (((), ("--full-history",)), (("--full-history",), ())):
+            with self.subTest(first=first):
+                self.export(HistoryAPI({"10": [message("99")]}),
+                            "--guild-id", "1", "--method", "history", *first)
+                api = HistoryAPI({})
+                original = self.output.read_bytes()
+                with self.assertRaises(SystemExit) as error:
+                    self.export(api, "--guild-id", "1", "--method", "history", "--resume", *second)
+                self.assertEqual(error.exception.code, 1)
+                self.assertEqual(api.calls, [])
+                self.assertEqual(self.output.read_bytes(), original)
+                self.output.unlink()
+        with self.assertRaises(SystemExit) as error:
+            self.export(HistoryAPI({}), "--guild-id", "1", "--method", "search", "--full-history")
+        self.assertEqual(error.exception.code, 2)

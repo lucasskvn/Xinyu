@@ -11,12 +11,18 @@ from .env import load_dotenv
 from .jsonl import load_jsonl
 
 
-def _load_resume_records(path):
-    return load_jsonl(path, required=("id", "channel_id"))
+def _load_resume_records(path, full_history=False):
+    records = load_jsonl(path, required=("id", "channel_id"))
+    if any((row.get("full_history") is True) != full_history for row in records):
+        raise ValueError(
+            "--resume : ne mélange pas un export --full-history avec un export filtré par auteur ; "
+            "utilise le même mode ou un nouveau fichier."
+        )
+    return records
 
 
-def _record(guild_id, message, channel_id):
-    return {
+def _record(guild_id, message, channel_id, full_history=False):
+    record = {
         "id": message["id"],
         "guild_id": str(guild_id),
         "channel_id": str(channel_id),
@@ -24,6 +30,11 @@ def _record(guild_id, message, channel_id):
         "created_at": message["timestamp"],
         "content": message["content"],
     }
+    if full_history:
+        record["full_history"] = True
+        if message.get("message_reference") is not None:
+            record["message_reference"] = message["message_reference"]
+    return record
 
 
 def _export_target(args, api):
@@ -67,11 +78,18 @@ def _history_channels(args, api):
 def export_messages(args, api=None):
     api, output = _export_target(args, api)
     resume = getattr(args, "resume", False)
-    records = _load_resume_records(output) if resume else []
+    full_history = getattr(args, "full_history", False)
+    records = _load_resume_records(output, full_history) if resume else []
+    authors = "tous auteurs confondus" if full_history else "du compte"
+    if full_history:
+        print(
+            "--full-history : n'exporte les messages d'autres personnes qu'avec leur consentement.",
+            file=sys.stderr, flush=True,
+        )
     seen = {str(record["id"]) for record in records}
     cursors = {}
     for record in records:
-        if str(record.get("author_id", args.user_id)) != str(args.user_id):
+        if not full_history and str(record.get("author_id", args.user_id)) != str(args.user_id):
             continue
         guild_id = str(record.get("guild_id", getattr(args, "guild_id", None)))
         key = (guild_id, str(record["channel_id"]))
@@ -106,7 +124,7 @@ def export_messages(args, api=None):
                     if page is None or not page:
                         break
                     for message in page:
-                        if str(message["author"]["id"]) != str(args.user_id):
+                        if not full_history and str(message["author"]["id"]) != str(args.user_id):
                             continue
                         if str(message["id"]) in seen:
                             continue
@@ -116,7 +134,7 @@ def export_messages(args, api=None):
                             if message.get("attachments"):
                                 attachment_only += 1
                             continue
-                        record = _record(guild_id, message, channel_id)
+                        record = _record(guild_id, message, channel_id, full_history)
                         file.write(json.dumps(record, ensure_ascii=False) + "\n")
                         count += 1
                         added += 1
@@ -132,7 +150,7 @@ def export_messages(args, api=None):
                 file.flush()
                 print(
                     f"Salon/fil {channels} terminé : {scanned} messages examinés, {count} conservés, "
-                    f"{empty_text} du compte sans texte ignorés (dont {attachment_only} avec pièce jointe) au total.",
+                    f"{empty_text} sans texte ignorés {authors} (dont {attachment_only} avec pièce jointe) au total.",
                     file=sys.stderr, flush=True,
                 )
     except BaseException:
@@ -145,7 +163,7 @@ def export_messages(args, api=None):
     if resume:
         print(f"Reprise : ajouts={added}.", file=sys.stderr, flush=True)
     print(
-        f"Messages du compte ignorés : {empty_text} sans texte, dont {attachment_only} avec pièce jointe.",
+        f"Messages ignorés {authors} : {empty_text} sans texte, dont {attachment_only} avec pièce jointe.",
         file=sys.stderr, flush=True,
     )
 
