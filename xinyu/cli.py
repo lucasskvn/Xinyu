@@ -83,6 +83,10 @@ def main(argv=None):
     preparation.add_argument("--dedupe", choices=("exact", "none"), default="exact")
     preparation.add_argument("--split-by", choices=("time", "hash"), default="time")
     preparation.add_argument("--seed", type=int, default=42)
+    preparation.add_argument("--profile", choices=("strict", "loose"), default="strict",
+                             help="Filtrage du texte après masquage")
+    preparation.add_argument("--max-repeats", type=int,
+                             help="Plafond d’occurrences par texte normalisé (remplace la déduplication)")
     preparation.set_defaults(action=prepare)
 
     contexts = sub.add_parser("contexts", help="Build context -> reply pairs")
@@ -142,6 +146,8 @@ def main(argv=None):
     guilds.set_defaults(action=_list_guilds)
 
     args = parser.parse_args(argv)
+    if args.command == "prepare" and args.max_repeats is not None and args.max_repeats < 1:
+        parser.error("--max-repeats doit être supérieur à zéro")
     if args.command == "export":
         history_only = args.dm or args.all_guilds
         args.method = args.method or ("history" if history_only or args.full_history else "search")

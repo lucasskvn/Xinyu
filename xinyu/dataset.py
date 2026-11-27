@@ -3,6 +3,7 @@
 from collections import Counter
 from datetime import datetime, timezone
 import hashlib
+import json
 from pathlib import Path
 import random
 import re
@@ -259,7 +260,7 @@ def format_stats(report):
     return "\n".join(lines)
 
 
-def _validate_rows(rows, kind, split):
+def _validate_rows(rows, kind, split, max_repeats=1):
     errors = []
     warnings = []
     missing = Counter()
@@ -304,7 +305,7 @@ def _validate_rows(rows, kind, split):
     duplicate_ids = sum(count - 1 for count in ids.values() if count > 1)
     if duplicate_ids:
         errors.append(f"{split}: {duplicate_ids} duplicate id(s)")
-    duplicate_keys = sum(count - 1 for count in keys.values() if count > 1)
+    duplicate_keys = sum(count - max_repeats for count in keys.values() if count > max_repeats)
     if duplicate_keys:
         message = f"{split}: {duplicate_keys} duplicate content key(s)"
         if kind == "messages":
@@ -321,10 +322,20 @@ def validate_path(path, kind="auto", strict=False):
     kind = _resolve_kind(splits, kind)
     errors = []
     warnings = []
+    max_repeats = 1
+    manifest = Path(path) / "manifest.json"
+    if is_dir and kind == "style" and manifest.is_file():
+        with manifest.open(encoding="utf-8") as handle:
+            metadata = json.load(handle)
+        if isinstance(metadata, dict) and metadata.get("kind") == "style":
+            options = metadata.get("options")
+            cap = options.get("max_repeats") if isinstance(options, dict) else None
+            if type(cap) is int and cap > 0:
+                max_repeats = cap
     for name, rows in splits.items():
         if not rows:
             errors.append(f"{name}: split is empty")
-        split_errors, split_warnings = _validate_rows(rows, kind, name)
+        split_errors, split_warnings = _validate_rows(rows, kind, name, max_repeats)
         errors.extend(split_errors)
         warnings.extend(split_warnings)
     if is_dir and "train" in splits and "validation" in splits:
