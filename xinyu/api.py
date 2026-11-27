@@ -153,6 +153,24 @@ def accessible_channels(api, guild_id):
                 before = next_before
 
 
+def iter_guilds(api):
+    after = None
+    limit = 200
+    while True:
+        params: dict[str, int | str] = {"limit": limit}
+        if after is not None:
+            params["after"] = after
+        page = api.get("/users/@me/guilds", params)
+        for guild in page:
+            if after is None or int(guild["id"]) > int(after):
+                yield guild
+        if len(page) < limit:
+            break
+        next_after = max((str(guild["id"]) for guild in page), key=int)
+        if after is not None and int(next_after) <= int(after):
+            raise RuntimeError("Pagination des serveurs bloquée")
+        after = next_after
+
+
 def list_guilds(token):
-    api = DiscordAPI(token)
-    return api.get("/users/@me/guilds")
+    return list(iter_guilds(DiscordAPI(token)))

@@ -54,11 +54,14 @@ def main(argv=None):
     importer.set_defaults(action=run_import)
 
     exporter = sub.add_parser("export", help="Export messages from an account")
-    exporter.add_argument("--guild-id", required=True)
+    scope = exporter.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--guild-id", help="exporter un seul serveur")
+    scope.add_argument("--dm", action="store_true", help="exporter les messages privés et de groupe")
+    scope.add_argument("--all-guilds", action="store_true", help="exporter tous les serveurs du compte")
     exporter.add_argument("--user-id", required=True)
     exporter.add_argument("--output", default="data/messages.jsonl")
     exporter.add_argument(
-        "--method", choices=("search", "history"), default="search",
+        "--method", choices=("search", "history"),
         help="search: filter by author via Discord search (fast); history: scan the full history (exhaustive but slow)",
     )
     exporter.add_argument("--resume", action="store_true", help="extend an existing export")
@@ -119,10 +122,15 @@ def main(argv=None):
     guilds.set_defaults(action=_list_guilds)
 
     args = parser.parse_args(argv)
-    if args.command == "export" and args.from_oldest and (not args.resume or args.method != "search"):
-        parser.error("--from-oldest nécessite --resume et --method search")
-    if args.command == "export" and not (args.guild_id.isdigit() and args.user_id.isdigit()):
-        parser.error("--guild-id et --user-id doivent être des identifiants numériques Discord")
+    if args.command == "export":
+        history_only = args.dm or args.all_guilds
+        args.method = args.method or ("history" if history_only else "search")
+        if history_only and args.method != "history":
+            parser.error("--dm et --all-guilds nécessitent --method history")
+        if args.from_oldest and (not args.resume or args.method != "search"):
+            parser.error("--from-oldest nécessite --resume et --method search")
+        if not args.user_id.isdigit() or (args.guild_id is not None and not args.guild_id.isdigit()):
+            parser.error("--guild-id et --user-id doivent être des identifiants numériques Discord")
     if args.command == "contexts" and not args.user_id.isdigit():
         parser.error("--user-id doit être un identifiant numérique Discord")
     if args.command in ("prepare", "contexts") and not 0 < args.validation_fraction < 1:

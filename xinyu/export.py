@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import time
 
-from .api import DiscordAPI, accessible_channels
+from .api import DiscordAPI, accessible_channels, iter_guilds
 from .env import load_dotenv
 from .jsonl import load_jsonl
 
@@ -15,10 +15,10 @@ def _load_resume_records(path):
     return load_jsonl(path, required=("id", "channel_id"))
 
 
-def _record(args, message, channel_id):
+def _record(guild_id, message, channel_id):
     return {
         "id": message["id"],
-        "guild_id": str(args.guild_id),
+        "guild_id": str(guild_id),
         "channel_id": str(channel_id),
         "author_id": str(message["author"]["id"]),
         "created_at": message["timestamp"],
@@ -49,6 +49,21 @@ def _export_target(args, api):
     return api, output
 
 
+def _history_channels(args, api):
+    if getattr(args, "dm", False):
+        for channel in api.get("/users/@me/channels"):
+            if channel["type"] in (1, 3):
+                yield "dm", str(channel["id"])
+        return
+    if getattr(args, "all_guilds", False):
+        guild_ids = (str(guild["id"]) for guild in iter_guilds(api))
+    else:
+        guild_ids = (str(args.guild_id),)
+    for guild_id in guild_ids:
+        for channel_id in accessible_channels(api, guild_id):
+            yield guild_id, str(channel_id)
+
+
 def export_messages(args, api=None):
     api, output = _export_target(args, api)
     resume = getattr(args, "resume", False)
@@ -56,10 +71,13 @@ def export_messages(args, api=None):
     seen = {str(record["id"]) for record in records}
     cursors = {}
     for record in records:
-        channel_id = str(record["channel_id"])
+        if str(record.get("author_id", args.user_id)) != str(args.user_id):
+            continue
+        guild_id = str(record.get("guild_id", getattr(args, "guild_id", None)))
+        key = (guild_id, str(record["channel_id"]))
         message_id = str(record["id"])
-        if channel_id not in cursors or int(message_id) < int(cursors[channel_id]):
-            cursors[channel_id] = message_id
+        if key not in cursors or int(message_id) < int(cursors[key]):
+            cursors[key] = message_id
     count = len(seen)
     added = 0
     channels = 0
@@ -76,10 +94,10 @@ def export_messages(args, api=None):
     file = output.open("a" if resume else "x", encoding="utf-8")
     try:
         with file:
-            for channel_id in accessible_channels(api, args.guild_id):
+            for guild_id, channel_id in _history_channels(args, api):
                 channels += 1
                 print(f"Salon/fil {channels} ({channel_id}) : lecture de l'historique...", file=sys.stderr, flush=True)
-                before = cursors.get(str(channel_id)) if resume else None
+                before = cursors.get((guild_id, channel_id))
                 while True:
                     params = {"limit": 100}
                     if before:
@@ -88,17 +106,17 @@ def export_messages(args, api=None):
                     if page is None or not page:
                         break
                     for message in page:
-                        if message["author"]["id"] != str(args.user_id):
+                        if str(message["author"]["id"]) != str(args.user_id):
                             continue
-                        if message["id"] in seen:
+                        if str(message["id"]) in seen:
                             continue
-                        seen.add(message["id"])
+                        seen.add(str(message["id"]))
                         if not message.get("content", "").strip():
                             empty_text += 1
                             if message.get("attachments"):
                                 attachment_only += 1
                             continue
-                        record = _record(args, message, channel_id)
+                        record = _record(guild_id, message, channel_id)
                         file.write(json.dumps(record, ensure_ascii=False) + "\n")
                         count += 1
                         added += 1
@@ -234,7 +252,7 @@ def export_search(args, api=None):
                         if message.get("attachments"):
                             attachment_only += 1
                         continue
-                    record = _record(args, message, message["channel_id"])
+                    record = _record(args.guild_id, message, message["channel_id"])
                     file.write(json.dumps(record, ensure_ascii=False) + "\n")
                     count += 1
                     added += 1
