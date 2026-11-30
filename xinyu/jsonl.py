@@ -26,12 +26,9 @@ def repair_tail(path, required=()):
         file.truncate(cut + 1 if cut >= 0 else 0)
 
 
-def load_jsonl(path, required=(), repair=True):
-    """Load JSONL, validating required fields and line numbers."""
+def stream_jsonl(path, required=()):
+    """Yield JSONL records one by one, validating required fields and line numbers."""
     path = Path(path)
-    if repair:
-        repair_tail(path, required)
-    records = []
     with path.open(encoding="utf-8") as file:
         for number, line in enumerate(file, 1):
             if not line.strip():
@@ -47,8 +44,15 @@ def load_jsonl(path, required=(), repair=True):
                 raise ValueError(
                     f"{path}:{number} champs manquants : {', '.join(missing)}"
                 )
-            records.append(record)
-    return records
+            yield record
+
+
+def load_jsonl(path, required=(), repair=True):
+    """Load JSONL, validating required fields and line numbers."""
+    path = Path(path)
+    if repair:
+        repair_tail(path, required)
+    return list(stream_jsonl(path, required))
 
 
 def write_jsonl(path, rows):

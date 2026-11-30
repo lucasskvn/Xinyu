@@ -140,3 +140,21 @@ class OfflinePairsTest(unittest.TestCase):
             main(["pairs", "--author-id", "1", "--messages", str(self.source), "--output", str(output)])
         self.assertIn("--split-by hash", error.getvalue())
         self.assertFalse(output.exists())
+
+    def test_pairs_never_loads_the_whole_export_into_memory(self):
+        rows = [
+            message(1, 0, "2", "Première question", channel="10"),
+            message(2, 1, "1", "Première réponse", channel="10"),
+            message(3, 2, "2", "Deuxième question", channel="20"),
+            message(4, 3, "1", "Deuxième réponse", channel="20"),
+        ]
+        write_jsonl(self.source, rows)
+        output = self.root / "pairs"
+        with (patch("xinyu.jsonl.load_jsonl", side_effect=AssertionError("load_jsonl")),
+              patch("xinyu.pairs.load_jsonl", create=True, side_effect=AssertionError("load_jsonl")),
+              patch("xinyu.cli.load_dotenv", side_effect=AssertionError("dotenv")),
+              redirect_stdout(StringIO())):
+            main(["pairs", "--author-id", "1", "--messages", str(self.source),
+                  "--output", str(output), "--split-by", "hash"])
+        pairs = load_jsonl(output / "pairs.jsonl", repair=False)
+        self.assertEqual([row["id"] for row in pairs], ["2", "4"])

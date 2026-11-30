@@ -1,12 +1,13 @@
 """Build context/reply pairs from a local, multi-author JSONL export."""
 
-from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
+import tempfile
 
 from .contexts import usable, write_pairs
-from .jsonl import load_jsonl, write_jsonl
+from .jsonl import stream_jsonl, write_jsonl
 from .text import clean_text, is_placeholder_only
 
 
@@ -50,33 +51,85 @@ def _sort_key(message):
     return message.time, 0, id_, id_
 
 
-def _read_channels(path):
-    channels = defaultdict(list)
-    seen = set()
-    for row in load_jsonl(path, required=("id", "channel_id", "created_at", "content"), repair=False):
-        id_ = _identifier(row["id"])
-        author = _identifier(row.get("author_id"))
-        channel = _identifier(row["channel_id"])
-        time = _timestamp(row["created_at"])
-        content = row["content"]
-        if id_ is None or author is None or channel is None or time is None:
-            continue
-        if id_ in seen or not isinstance(content, str):
-            continue
-        if row.get("author_bot") or row.get("type", 0) not in (0, 19):
-            continue
-        text = clean_text(content)
-        if not text:
-            continue
-        reference = None
-        metadata = row.get("message_reference")
-        if isinstance(metadata, dict):
-            reference_channel = metadata.get("channel_id")
-            if reference_channel is None or _identifier(reference_channel) == channel:
-                reference = _identifier(metadata.get("message_id"))
-        channels[channel].append(Message(id_, author, time, text, reference))
-        seen.add(id_)
+def _spill_messages(path, directory):
+    """Stream the export and spill compact messages into per-channel files.
+
+    Only the current line lives in memory, whatever the export size. Channels may
+    interleave freely in the export: each channel gets its own spill file, so a
+    later block of the same channel is simply appended. Duplicate message ids are
+    left in the spill and dropped again when the channel is loaded.
+    """
+    channels = {}
+    handles = {}
+
+    def handle_for(channel):
+        file = handles.get(channel)
+        if file is None:
+            if len(handles) >= 128:
+                for open_file in handles.values():
+                    open_file.close()
+                handles.clear()
+            name = channels.get(channel)
+            if name is None:
+                name = f"{len(channels)}.jsonl"
+                channels[channel] = name
+            file = (directory / name).open("a", encoding="utf-8")
+            handles[channel] = file
+        return file
+
+    try:
+        for row in stream_jsonl(
+            path, required=("id", "channel_id", "created_at", "content")
+        ):
+            id_ = _identifier(row["id"])
+            author = _identifier(row.get("author_id"))
+            channel = _identifier(row["channel_id"])
+            time = _timestamp(row["created_at"])
+            content = row["content"]
+            if id_ is None or author is None or channel is None or time is None:
+                continue
+            if not isinstance(content, str):
+                continue
+            if row.get("author_bot") or row.get("type", 0) not in (0, 19):
+                continue
+            text = clean_text(content)
+            if not text:
+                continue
+            reference = None
+            metadata = row.get("message_reference")
+            if isinstance(metadata, dict):
+                reference_channel = metadata.get("channel_id")
+                if reference_channel is None or _identifier(reference_channel) == channel:
+                    reference = _identifier(metadata.get("message_id"))
+            handle_for(channel).write(
+                json.dumps(
+                    [id_, author, time.isoformat(), text, reference],
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+    finally:
+        for open_file in handles.values():
+            open_file.close()
     return channels
+
+
+def _load_channel(directory, name):
+    """Load one channel's spilled messages, dropping duplicate ids in file order."""
+    messages = []
+    seen = set()
+    with (directory / name).open(encoding="utf-8") as file:
+        for line in file:
+            if not line.strip():
+                continue
+            id_, author, time, text, reference = json.loads(line)
+            if id_ in seen:
+                continue
+            seen.add(id_)
+            messages.append(
+                Message(id_, author, datetime.fromisoformat(time), text, reference)
+            )
+    return messages
 
 
 def _context(messages, indices, target):
@@ -148,10 +201,15 @@ def build_offline_pairs(args):
         window = timedelta(minutes=args.window_minutes)
     except OverflowError as error:
         raise ValueError("--window-minutes est trop grand.") from error
-    channels = _read_channels(args.messages)
     rows = []
-    for channel in sorted(channels):
-        rows.extend(_channel_pairs(channel, channels.pop(channel), args.author_id, window, args.max_context))
+    with tempfile.TemporaryDirectory(prefix="xinyu-pairs-") as spill:
+        spill_path = Path(spill)
+        channels = _spill_messages(args.messages, spill_path)
+        for channel in sorted(channels):
+            messages = _load_channel(spill_path, channels[channel])
+            rows.extend(
+                _channel_pairs(channel, messages, args.author_id, window, args.max_context)
+            )
     if len(rows) < 2:
         raise ValueError("Pas assez de paires : il faut au moins deux réponses avec un contexte d’un autre auteur.")
     try:
